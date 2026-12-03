@@ -99,7 +99,6 @@ def delete_tutor_from_db(username: str):
     return tutor is not None, saved_user_id
 
 
-# Гарантированно убираем админа из списка репетиторов при запуске
 delete_tutor_from_db(ADMIN_USERNAME)
 
 
@@ -175,12 +174,29 @@ def slots_kb(username: str, day_idx: int, is_admin_view: bool = False):
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+# Хранение ID последнего активного окна для каждого пользователя, чтобы удалять старые
+last_active_msg = {}
+
+
+async def replace_window(chat_id: int, text: str, reply_markup=None):
+    old_msg_id = last_active_msg.get(chat_id)
+    if old_msg_id:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_msg_id)
+        except Exception:
+            pass
+    sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+    last_active_msg[chat_id] = sent.message_id
+    return sent
+
+
 async def deny_callback(callback: types.CallbackQuery):
     await callback.answer(DENIED_TEXT, show_alert=True)
     try:
-        await callback.message.edit_text(DENIED_TEXT)
+        await callback.message.delete()
     except Exception:
         pass
+    last_active_msg.pop(callback.message.chat.id, None)
     await callback.message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
 
 
@@ -192,6 +208,7 @@ waiting_for_del = set()
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     username = message.from_user.username
+    chat_id = message.chat.id
 
     if not username:
         await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
@@ -213,9 +230,12 @@ async def cmd_start(message: types.Message):
                    (user_id, message.from_user.full_name, tutor[0]))
     conn.commit()
 
+    # Один раз выдаем нижнее меню репетитора при входе
+    await message.answer(f"✅ Добро пожаловать, {message.from_user.full_name}!", reply_markup=tutor_menu_kb())
+
     current_dirs = tutor[3].split("|") if tutor[3] else []
-    await message.answer(
-        f"✅ Добро пожаловать, {message.from_user.full_name}!\n"
+    await replace_window(
+        chat_id,
         "Выберите ваши направления (можно отметить несколько):",
         reply_markup=directions_kb(current_dirs)
     )
@@ -227,12 +247,20 @@ async def change_directions(message: types.Message):
     username = message.from_user.username
     if is_user_admin(username):
         return
+    try:
+        await message.delete()
+    except Exception:
+        pass
     tutor = get_tutor(username)
     if not tutor:
         await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
         return
     current_dirs = tutor[3].split("|") if tutor[3] else []
-    await message.answer("Отметьте ваши направления:", reply_markup=directions_kb(current_dirs))
+    await replace_window(
+        message.chat.id,
+        "Отметьте ваши направления:",
+        reply_markup=directions_kb(current_dirs)
+    )
 
 
 @dp.callback_query(F.data.startswith("dir:"))
@@ -255,6 +283,7 @@ async def toggle_direction(callback: types.CallbackQuery):
     cursor.execute("UPDATE tutors SET directions = ? WHERE username = ?", (new_val, tutor[0]))
     conn.commit()
 
+    await callback.answer()
     await callback.message.edit_reply_markup(reply_markup=directions_kb(current_dirs))
 
 
@@ -269,12 +298,14 @@ async def directions_done(callback: types.CallbackQuery):
         await callback.answer("Выберите хотя бы одно направление!", show_alert=True)
         return
 
+    await callback.answer("Направления сохранены!")
     await callback.message.edit_text(
         "✅ Направления сохранены!\n\n"
-        "Выберите день недели, чтобы отметить окошки (с 08:00 до 22:00):",
+        "Выберите день недели:\n"
+        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
         reply_markup=days_kb(tutor[0], is_admin_view=False)
     )
-    await callback.message.answer("Меню управления внизу 👇", reply_markup=tutor_menu_kb())
+    last_active_msg[callback.message.chat.id] = callback.message.message_id
 
 
 @dp.message(F.text == "📅 Моё расписание")
@@ -282,34 +313,10 @@ async def my_schedule(message: types.Message):
     username = message.from_user.username
     if is_user_admin(username):
         return
-    tutor = get_tutor(username)
-    if not tutor:
-        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
-        return
-    await message.answer(
-        "Выберите день недели:\n"
-        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
-        reply_markup=days_kb(tutor[0], is_admin_view=False)
-    )
-
-
-@dp.callback_query(F.data == "tut_back_days")
-async def back_to_days(callback: types.CallbackQuery):
-    username = callback.from_user.username
-    tutor = get_tutor(username)
-    if not tutor:
-        await deny_callback(callback)
-        return
-    await callback.message.edit_text(
-        "Выберите день недели:\n"
-        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
-        reply_markup=days_kb(tutor[0], is_admin_view=False)
-    )
-
-
-@dp.callback_query(F.data.startswith("tut_day:"))
-async def open_tutor_day(callback: types.CallbackQuery):
-    username = callback.from_user.username
+    try:
+        await message.delete()
+    except Exception:
+        pass
     tutor = get_tutor(username)
     if not tutor:
         await deny_callback(callback)
@@ -327,6 +334,7 @@ async def open_tutor_day(callback: types.CallbackQuery):
     cursor.execute("UPDATE tutors SET directions = ? WHERE username = ?", (new_val, tutor[0]))
     conn.commit()
 
+    await callback.answer()
     await callback.message.edit_reply_markup(reply_markup=directions_kb(current_dirs))
 
 
@@ -341,12 +349,14 @@ async def directions_done(callback: types.CallbackQuery):
         await callback.answer("Выберите хотя бы одно направление!", show_alert=True)
         return
 
+    await callback.answer("Направления сохранены!")
     await callback.message.edit_text(
         "✅ Направления сохранены!\n\n"
-        "Выберите день недели, чтобы отметить окошки (с 08:00 до 22:00):",
+        "Выберите день недели:\n"
+        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
         reply_markup=days_kb(tutor[0], is_admin_view=False)
     )
-    await callback.message.answer("Меню управления внизу 👇", reply_markup=tutor_menu_kb())
+    last_active_msg[callback.message.chat.id] = callback.message.message_id
 
 
 @dp.message(F.text == "📅 Моё расписание")
@@ -354,13 +364,17 @@ async def my_schedule(message: types.Message):
     username = message.from_user.username
     if is_user_admin(username):
         return
+    try:
+        await message.delete()
+    except Exception:
+        pass
     tutor = get_tutor(username)
     if not tutor:
         await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
         return
-    await message.answer(
-        "Выберите день недели:\n"
-        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
+    await replace_window(
+        message.chat.id,
+        "Выберите день недели:\n⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
         reply_markup=days_kb(tutor[0], is_admin_view=False)
     )
 
@@ -372,6 +386,7 @@ async def back_to_days(callback: types.CallbackQuery):
     if not tutor:
         await deny_callback(callback)
         return
+    await callback.answer()
     await callback.message.edit_text(
         "Выберите день недели:\n"
         "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
@@ -386,6 +401,7 @@ async def open_tutor_day(callback: types.CallbackQuery):
     if not tutor:
         await deny_callback(callback)
         return
+    await callback.answer()
     day_idx = int(callback.data.split(":")[1])
     await callback.message.edit_text(
         f"📅 {DAYS[day_idx]} — нажимайте на окошки (30 мин):\n"
@@ -417,25 +433,39 @@ async def toggle_tutor_slot(callback: types.CallbackQuery):
 async def admin_add_prompt(message: types.Message):
     if not is_user_admin(message.from_user.username):
         return
+    try:
+        await message.delete()
+    except Exception:
+        pass
     waiting_for_del.discard(message.from_user.id)
     waiting_for_add.add(message.from_user.id)
-    await message.answer("Введите никнейм репетитора в Telegram (например: @ivan_teacher):")
+    await replace_window(message.chat.id, "Введите никнейм репетитора в Telegram (например: @ivan_teacher):")
 
 
 @dp.message(F.text == "➖ Удалить репетитора")
 async def admin_del_prompt(message: types.Message):
     if not is_user_admin(message.from_user.username):
         return
+    try:
+        await message.delete()
+    except Exception:
+        pass
     waiting_for_add.discard(message.from_user.id)
     waiting_for_del.add(message.from_user.id)
-    await message.answer("Введите никнейм репетитора, которого нужно удалить:")
+    await replace_window(message.chat.id, "Введите никнейм репетитора, которого нужно удалить:")
 
 
 @dp.message(F.text == "👑 Расписание репетиторов")
 async def admin_view_tutors(message: types.Message):
     if not is_user_admin(message.from_user.username):
         return
-    await show_tutors_list(message)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    waiting_for_add.discard(message.from_user.id)
+    waiting_for_del.discard(message.from_user.id)
+    await show_tutors_list(message.chat.id, is_edit=False)
 
 
 async def show_tutors_list(target, is_edit: bool = False):
@@ -446,7 +476,7 @@ async def show_tutors_list(target, is_edit: bool = False):
         if is_edit:
             await target.edit_text(text)
         else:
-            await target.answer(text)
+            await replace_window(target, text)
         return
 
     buttons = []
@@ -462,7 +492,7 @@ async def show_tutors_list(target, is_edit: bool = False):
     if is_edit:
         await target.edit_text(text, reply_markup=kb)
     else:
-        await target.answer(text, reply_markup=kb)
+        await replace_window(target, text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "adm_list")
@@ -481,7 +511,7 @@ async def cb_admin_tutor_card(callback: types.CallbackQuery):
     uname = callback.data.split(":", 1)[1]
     tutor = get_tutor(uname)
     if not tutor:
-        await callback.message.answer("Репетитор не найден")
+        await callback.message.edit_text("Репетитор не найден")
         return
 
     dirs_text = tutor[3].replace("|", ", ") if tutor[3] else "Не выбраны"
@@ -554,33 +584,32 @@ async def handle_text(message: types.Message):
             waiting_for_add.remove(uid)
             clean_uname = clean_username(message.text)
             if not clean_uname:
-                await message.answer("❌ Некорректный никнейм.")
+                await replace_window(message.chat.id, "❌ Некорректный никнейм.")
                 return
             if is_user_admin(clean_uname):
-                await message.answer("⚠️ Администратора нельзя добавить в список репетиторов.")
+                await replace_window(message.chat.id, "⚠️ Администратора нельзя добавить в список репетиторов.")
                 return
             if not get_tutor(clean_uname):
                 cursor.execute("INSERT INTO tutors (username) VALUES (?)", (clean_uname,))
                 conn.commit()
-            await message.answer("Репетитор добавлен 👍")
+            await replace_window(message.chat.id, "Репетитор добавлен 👍")
             return
 
         if uid in waiting_for_del:
             waiting_for_del.remove(uid)
             clean_uname = clean_username(message.text)
             if not clean_uname:
-                await message.answer("❌ Некорректный никнейм.")
+                await replace_window(message.chat.id, "❌ Некорректный никнейм.")
                 return
-            was_deleted, tutor_user_id = delete_tutor_from_db(clean_uname)
             if was_deleted:
-                await message.answer("Репетитор удален 👍")
+                await replace_window(message.chat.id, "Репетитор удален 👍")
                 if tutor_user_id:
                     try:
                         await bot.send_message(tutor_user_id, DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
                     except Exception:
                         pass
             else:
-                await message.answer(f"⚠️ Репетитор @{clean_uname} не найден в базе.")
+                await replace_window(message.chat.id, f"⚠️ Репетитор @{clean_uname} не найден в базе.")
             return
         return
 
