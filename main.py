@@ -2,7 +2,7 @@ import asyncio
 import sqlite3
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
 
 # ==========================================
 BOT_TOKEN = "9254609674:AAE9ZNRl9G9NPsUWDx_ZXhfjTJcRiNGf1mo"
@@ -29,6 +29,8 @@ for h in range(8, 22):
 
 STATUS_ICONS = {0: "⬜", 1: "🟢", 2: "🔴"}
 STATUS_NAMES = {0: "Не работает", 1: "Готов работать", 2: "Уже работает"}
+
+DENIED_TEXT = "❌ Нет доступа ❌"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -57,44 +59,82 @@ CREATE TABLE IF NOT EXISTS schedule (
 conn.commit()
 
 
+def clean_username(raw: str) -> str:
+    if not raw:
+        return ""
+    return raw.strip().lstrip("@").lower()
+
+
 def is_user_admin(username: str) -> bool:
-    if not username:
-        return False
-    return username.lower().lstrip("@") == ADMIN_USERNAME.lower().lstrip("@")
+    return clean_username(username) == clean_username(ADMIN_USERNAME)
 
 
 def get_tutor(username: str):
-    if not username:
+    target = clean_username(username)
+    if not target:
         return None
-    cursor.execute("SELECT * FROM tutors WHERE LOWER(username) = LOWER(?)", (username.lstrip("@"),))
-    return cursor.fetchone()
+    cursor.execute("SELECT username, user_id, full_name, directions FROM tutors")
+    for row in cursor.fetchall():
+        if clean_username(row[0]) == target:
+            return row
+    return None
+
+
+def delete_tutor_from_db(username: str):
+    target = clean_username(username)
+    tutor = get_tutor(target)
+    saved_user_id = tutor[1] if tutor else None
+
+    cursor.execute("SELECT username FROM tutors")
+    for (db_uname,) in cursor.fetchall():
+        if clean_username(db_uname) == target:
+            cursor.execute("DELETE FROM tutors WHERE username = ?", (db_uname,))
+
+    cursor.execute("SELECT DISTINCT username FROM schedule")
+    for (db_uname,) in cursor.fetchall():
+        if clean_username(db_uname) == target:
+            cursor.execute("DELETE FROM schedule WHERE username = ?", (db_uname,))
+
+    conn.commit()
+    return tutor is not None, saved_user_id
+
+
+# Гарантированно убираем админа из списка репетиторов при запуске
+delete_tutor_from_db(ADMIN_USERNAME)
 
 
 def get_slot_status(username: str, day_idx: int, slot_str: str) -> int:
+    target = clean_username(username)
     cursor.execute(
-        "SELECT status FROM schedule WHERE LOWER(username) = LOWER(?) AND day_idx = ? AND slot_str = ?",
-        (username.lstrip("@"), day_idx, slot_str)
+        "SELECT status FROM schedule WHERE LOWER(username) = ? AND day_idx = ? AND slot_str = ?",
+        (target, day_idx, slot_str)
     )
     row = cursor.fetchone()
     return row[0] if row else 0
 
 
 def set_slot_status(username: str, day_idx: int, slot_str: str, status: int):
+    target = clean_username(username)
     cursor.execute("""
     INSERT INTO schedule (username, day_idx, slot_str, status)
-    VALUES (LOWER(?), ?, ?, ?)
+    VALUES (?, ?, ?, ?)
     ON CONFLICT(username, day_idx, slot_str) DO UPDATE SET status = excluded.status
-    """, (username.lstrip("@"), day_idx, slot_str, status))
+    """, (target, day_idx, slot_str, status))
     conn.commit()
 
 
-def main_menu_kb(is_admin: bool):
+def admin_menu_kb():
+    buttons = [
+        [KeyboardButton(text="👑 Расписание репетиторов")],
+        [KeyboardButton(text="➕ Добавить репетитора"), KeyboardButton(text="➖ Удалить репетитора")]
+    ]
+    return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
+
+
+def tutor_menu_kb():
     buttons = [
         [KeyboardButton(text="📅 Моё расписание"), KeyboardButton(text="📚 Мои направления")]
     ]
-    if is_admin:
-        buttons.append([KeyboardButton(text="👑 Админ: Расписание репетиторов")])
-        buttons.append([KeyboardButton(text="➕ Добавить репетитора"), KeyboardButton(text="➖ Удалить репетитора")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
 
@@ -135,6 +175,15 @@ def slots_kb(username: str, day_idx: int, is_admin_view: bool = False):
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+async def deny_callback(callback: types.CallbackQuery):
+    await callback.answer(DENIED_TEXT, show_alert=True)
+    try:
+        await callback.message.edit_text(DENIED_TEXT)
+    except Exception:
+        pass
+    await callback.message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
+
+
 waiting_for_add = set()
 waiting_for_del = set()
 
@@ -145,57 +194,57 @@ async def cmd_start(message: types.Message):
     username = message.from_user.username
 
     if not username:
-        await message.answer("Нет доступа")
+        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
         return
 
-    is_admin = is_user_admin(username)
-
-    if is_admin:
-        if not get_tutor(username):
-            cursor.execute("INSERT INTO tutors (username, user_id, full_name) VALUES (LOWER(?), ?, ?)",
-                           (username, user_id, message.from_user.full_name))
-            conn.commit()
+    if is_user_admin(username):
         await message.answer(
             "Вы вошли как администратор. Нажмите «➕ Добавить репетитора»",
-            reply_markup=main_menu_kb(True)
+            reply_markup=admin_menu_kb()
         )
         return
 
     tutor = get_tutor(username)
     if not tutor:
-        await message.answer("Нет доступа")
+        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
         return
 
-    cursor.execute("UPDATE tutors SET user_id = ?, full_name = ? WHERE LOWER(username) = LOWER(?)",
-                   (user_id, message.from_user.full_name, username))
+    cursor.execute("UPDATE tutors SET user_id = ?, full_name = ? WHERE username = ?",
+                   (user_id, message.from_user.full_name, tutor[0]))
     conn.commit()
 
-    current_dirs = tutor[3].split("|") if (tutor and tutor[3]) else []
+    current_dirs = tutor[3].split("|") if tutor[3] else []
     await message.answer(
-        f"✅ Добро пожаловать, **{message.from_user.full_name}**!\n"
-        "Выберите ваши **направления** (можно отметить несколько):",
-        reply_markup=directions_kb(current_dirs),
-        parse_mode="Markdown"
+        f"✅ Добро пожаловать, {message.from_user.full_name}!\n"
+        "Выберите ваши направления (можно отметить несколько):",
+        reply_markup=directions_kb(current_dirs)
     )
 
 
+# --- МЕНЮ И ЛОГИКА РЕПЕТИТОРА ---
 @dp.message(F.text == "📚 Мои направления")
 async def change_directions(message: types.Message):
     username = message.from_user.username
+    if is_user_admin(username):
+        return
     tutor = get_tutor(username)
     if not tutor:
-        await message.answer("Нет доступа")
+        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
         return
     current_dirs = tutor[3].split("|") if tutor[3] else []
-    await message.answer("Отметьте ваши **направления**:", reply_markup=directions_kb(current_dirs), parse_mode="Markdown")
+    await message.answer("Отметьте ваши направления:", reply_markup=directions_kb(current_dirs))
 
 
 @dp.callback_query(F.data.startswith("dir:"))
 async def toggle_direction(callback: types.CallbackQuery):
-    d = callback.data.split(":", 1)[1]
     username = callback.from_user.username
     tutor = get_tutor(username)
-    current_dirs = tutor[3].split("|") if (tutor and tutor[3]) else []
+    if not tutor:
+        await deny_callback(callback)
+        return
+
+    d = callback.data.split(":", 1)[1]
+    current_dirs = tutor[3].split("|") if tutor[3] else []
 
     if d in current_dirs:
         current_dirs.remove(d)
@@ -203,7 +252,7 @@ async def toggle_direction(callback: types.CallbackQuery):
         current_dirs.append(d)
 
     new_val = "|".join(current_dirs)
-    cursor.execute("UPDATE tutors SET directions = ? WHERE LOWER(username) = LOWER(?)", (new_val, username))
+    cursor.execute("UPDATE tutors SET directions = ? WHERE username = ?", (new_val, tutor[0]))
     conn.commit()
 
     await callback.message.edit_reply_markup(reply_markup=directions_kb(current_dirs))
@@ -213,87 +262,164 @@ async def toggle_direction(callback: types.CallbackQuery):
 async def directions_done(callback: types.CallbackQuery):
     username = callback.from_user.username
     tutor = get_tutor(username)
-    if not tutor or not tutor[3]:
+    if not tutor:
+        await deny_callback(callback)
+        return
+    if not tutor[3]:
         await callback.answer("Выберите хотя бы одно направление!", show_alert=True)
         return
 
-    is_admin = is_user_admin(username)
     await callback.message.edit_text(
         "✅ Направления сохранены!\n\n"
-        "Выберите **день недели**, чтобы отметить окошки (с 08:00 до 22:00):",
-        reply_markup=days_kb(username, is_admin_view=False),
-        parse_mode="Markdown"
+        "Выберите день недели, чтобы отметить окошки (с 08:00 до 22:00):",
+        reply_markup=days_kb(tutor[0], is_admin_view=False)
     )
-    await callback.message.answer("Меню управления внизу 👇", reply_markup=main_menu_kb(is_admin))
+    await callback.message.answer("Меню управления внизу 👇", reply_markup=tutor_menu_kb())
 
 
 @dp.message(F.text == "📅 Моё расписание")
 async def my_schedule(message: types.Message):
     username = message.from_user.username
-    if not get_tutor(username):
-        await message.answer("Нет доступа")
+    if is_user_admin(username):
+        return
+    tutor = get_tutor(username)
+    if not tutor:
+        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
         return
     await message.answer(
-        "Выберите **день недели**:\n"
+        "Выберите день недели:\n"
         "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
-        reply_markup=days_kb(username, is_admin_view=False),
-        parse_mode="Markdown"
+        reply_markup=days_kb(tutor[0], is_admin_view=False)
     )
 
 
 @dp.callback_query(F.data == "tut_back_days")
 async def back_to_days(callback: types.CallbackQuery):
     username = callback.from_user.username
+    tutor = get_tutor(username)
+    if not tutor:
+        await deny_callback(callback)
+        return
     await callback.message.edit_text(
-        "Выберите **день недели**:\n"
+        "Выберите день недели:\n"
         "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
-        reply_markup=days_kb(username, is_admin_view=False),
-        parse_mode="Markdown"
+        reply_markup=days_kb(tutor[0], is_admin_view=False)
     )
 
 
 @dp.callback_query(F.data.startswith("tut_day:"))
 async def open_tutor_day(callback: types.CallbackQuery):
-    day_idx = int(callback.data.split(":")[1])
     username = callback.from_user.username
+    tutor = get_tutor(username)
+    if not tutor:
+        await deny_callback(callback)
+        return
+
+    d = callback.data.split(":", 1)[1]
+    current_dirs = tutor[3].split("|") if tutor[3] else []
+
+    if d in current_dirs:
+        current_dirs.remove(d)
+    else:
+        current_dirs.append(d)
+
+    new_val = "|".join(current_dirs)
+    cursor.execute("UPDATE tutors SET directions = ? WHERE username = ?", (new_val, tutor[0]))
+    conn.commit()
+
+    await callback.message.edit_reply_markup(reply_markup=directions_kb(current_dirs))
+
+
+@dp.callback_query(F.data == "dir_done")
+async def directions_done(callback: types.CallbackQuery):
+    username = callback.from_user.username
+    tutor = get_tutor(username)
+    if not tutor:
+        await deny_callback(callback)
+        return
+    if not tutor[3]:
+        await callback.answer("Выберите хотя бы одно направление!", show_alert=True)
+        return
+
     await callback.message.edit_text(
-        f"📅 **{DAYS[day_idx]}** — нажимайте на окошки (30 мин):\n"
+        "✅ Направления сохранены!\n\n"
+        "Выберите день недели, чтобы отметить окошки (с 08:00 до 22:00):",
+        reply_markup=days_kb(tutor[0], is_admin_view=False)
+    )
+    await callback.message.answer("Меню управления внизу 👇", reply_markup=tutor_menu_kb())
+
+
+@dp.message(F.text == "📅 Моё расписание")
+async def my_schedule(message: types.Message):
+    username = message.from_user.username
+    if is_user_admin(username):
+        return
+    tutor = get_tutor(username)
+    if not tutor:
+        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
+        return
+    await message.answer(
+        "Выберите день недели:\n"
+        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
+        reply_markup=days_kb(tutor[0], is_admin_view=False)
+    )
+
+
+@dp.callback_query(F.data == "tut_back_days")
+async def back_to_days(callback: types.CallbackQuery):
+    username = callback.from_user.username
+    tutor = get_tutor(username)
+    if not tutor:
+        await deny_callback(callback)
+        return
+    await callback.message.edit_text(
+        "Выберите день недели:\n"
+        "⬜ — Не работает\n🟢 — Готов работать\n🔴 — Уже работает",
+        reply_markup=days_kb(tutor[0], is_admin_view=False)
+    )
+
+
+@dp.callback_query(F.data.startswith("tut_day:"))
+async def open_tutor_day(callback: types.CallbackQuery):
+    username = callback.from_user.username
+    tutor = get_tutor(username)
+    if not tutor:
+        await deny_callback(callback)
+        return
+    day_idx = int(callback.data.split(":")[1])
+    await callback.message.edit_text(
+        f"📅 {DAYS[day_idx]} — нажимайте на окошки (30 мин):\n"
         "⬜ Не работает ➡️ 🟢 Готов работать ➡️ 🔴 Уже работает",
-        reply_markup=slots_kb(username, day_idx, is_admin_view=False),
-        parse_mode="Markdown"
+        reply_markup=slots_kb(tutor[0], day_idx, is_admin_view=False)
     )
 
 
 @dp.callback_query(F.data.startswith("tut_slot:"))
 async def toggle_tutor_slot(callback: types.CallbackQuery):
+    username = callback.from_user.username
+    tutor = get_tutor(username)
+    if not tutor:
+        await deny_callback(callback)
+        return
     _, day_str, slot = callback.data.split(":", 2)
     day_idx = int(day_str)
-    username = callback.from_user.username
 
-    current_st = get_slot_status(username, day_idx, slot)
+    current_st = get_slot_status(tutor[0], day_idx, slot)
     next_st = (current_st + 1) % 3
-    set_slot_status(username, day_idx, slot, next_st)
+    set_slot_status(tutor[0], day_idx, slot, next_st)
 
     await callback.answer(f"{slot}: {STATUS_NAMES[next_st]}")
-    await callback.message.edit_reply_markup(reply_markup=slots_kb(username, day_idx, is_admin_view=False))
+    await callback.message.edit_reply_markup(reply_markup=slots_kb(tutor[0], day_idx, is_admin_view=False))
 
 
+# --- МЕНЮ И ЛОГИКА АДМИНИСТРАТОРА ---
 @dp.message(F.text == "➕ Добавить репетитора")
 async def admin_add_prompt(message: types.Message):
     if not is_user_admin(message.from_user.username):
         return
     waiting_for_del.discard(message.from_user.id)
     waiting_for_add.add(message.from_user.id)
-    await message.answer("Введите **никнейм репетитора** в Telegram (например: `@ivan_teacher`):", parse_mode="Markdown")
-
-
-@dp.message(F.text == "➖ Удалить репетитора")
-async def admin_del_prompt(message: types.Message):
-    if not is_user_admin(message.from_user.username):
-        return
-    waiting_for_del.discard(message.from_user.id)
-    waiting_for_add.add(message.from_user.id)
-    await message.answer("Введите **никнейм репетитора** в Telegram (например: `@ivan_teacher`):", parse_mode="Markdown")
+    await message.answer("Введите никнейм репетитора в Telegram (например: @ivan_teacher):")
 
 
 @dp.message(F.text == "➖ Удалить репетитора")
@@ -302,10 +428,10 @@ async def admin_del_prompt(message: types.Message):
         return
     waiting_for_add.discard(message.from_user.id)
     waiting_for_del.add(message.from_user.id)
-    await message.answer("Введите **никнейм репетитора**, которого нужно удалить:", parse_mode="Markdown")
+    await message.answer("Введите никнейм репетитора, которого нужно удалить:")
 
 
-@dp.message(F.text == "👑 Админ: Расписание репетиторов")
+@dp.message(F.text == "👑 Расписание репетиторов")
 async def admin_view_tutors(message: types.Message):
     if not is_user_admin(message.from_user.username):
         return
@@ -314,7 +440,7 @@ async def admin_view_tutors(message: types.Message):
 
 async def show_tutors_list(target, is_edit: bool = False):
     cursor.execute("SELECT username, full_name, directions FROM tutors")
-    rows = cursor.fetchall()
+    rows = [r for r in cursor.fetchall() if not is_user_admin(r[0])]
     if not rows:
         text = "В базе пока нет репетиторов. Нажмите «➕ Добавить репетитора»."
         if is_edit:
@@ -332,24 +458,30 @@ async def show_tutors_list(target, is_edit: bool = False):
         buttons.append([InlineKeyboardButton(text=label, callback_data=f"adm_tut:{uname}")])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    text = "👥 **Репетиторы в базе** (нажмите, чтобы открыть окошки):"
+    text = "👥 Репетиторы в базе (нажмите, чтобы открыть окошки):"
     if is_edit:
-        await target.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+        await target.edit_text(text, reply_markup=kb)
     else:
-        await target.answer(text, reply_markup=kb, parse_mode="Markdown")
+        await target.answer(text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "adm_list")
 async def cb_admin_list(callback: types.CallbackQuery):
+    if not is_user_admin(callback.from_user.username):
+        return
+    await callback.answer()
     await show_tutors_list(callback.message, is_edit=True)
 
 
 @dp.callback_query(F.data.startswith("adm_tut:"))
 async def cb_admin_tutor_card(callback: types.CallbackQuery):
+    if not is_user_admin(callback.from_user.username):
+        return
+    await callback.answer()
     uname = callback.data.split(":", 1)[1]
     tutor = get_tutor(uname)
     if not tutor:
-        await callback.answer("Репетитор не найден")
+        await callback.message.answer("Репетитор не найден")
         return
 
     dirs_text = tutor[3].replace("|", ", ") if tutor[3] else "Не выбраны"
@@ -359,7 +491,7 @@ async def cb_admin_tutor_card(callback: types.CallbackQuery):
         free_s = []
         busy_s = []
         for s in SLOTS:
-            st = get_slot_status(uname, d_idx, s)
+            st = get_slot_status(tutor[0], d_idx, s)
             if st == 1:
                 free_s.append(s)
             elif st == 2:
@@ -370,33 +502,37 @@ async def cb_admin_tutor_card(callback: types.CallbackQuery):
                 parts.append(f"🟢 {', '.join(free_s)}")
             if busy_s:
                 parts.append(f"🔴 {', '.join(busy_s)}")
-            summary_lines.append(f"**{d_name}:** " + " | ".join(parts))
+            summary_lines.append(f"{d_name}: " + " | ".join(parts))
 
-    schedule_text = "\n".join(summary_lines) if summary_lines else "_Окошки ещё не заполнены_"
+    schedule_text = "\n".join(summary_lines) if summary_lines else "Окошки ещё не заполнены"
 
     text = (
-        f"👤 **Репетитор:** {tutor[2] or 'Не заходил в бот'} (@{tutor[0]})\n"
-        f"📚 **Направления:** {dirs_text}\n\n"
-        f"📋 **Сводка на неделю:**\n{schedule_text}\n\n"
+        f"👤 Репетитор: {tutor[2] or 'Не заходил в бот'} (@{tutor[0]})\n"
+        f"📚 Направления: {dirs_text}\n\n"
+        f"📋 Сводка на неделю:\n{schedule_text}\n\n"
         "Выберите день ниже, чтобы посмотреть или изменить окошки:"
     )
-    await callback.message.edit_text(text, reply_markup=days_kb(uname, is_admin_view=True), parse_mode="Markdown")
+    await callback.message.edit_text(text, reply_markup=days_kb(tutor[0], is_admin_view=True))
 
 
 @dp.callback_query(F.data.startswith("adm_day:"))
 async def cb_admin_day(callback: types.CallbackQuery):
+    if not is_user_admin(callback.from_user.username):
+        return
+    await callback.answer()
     _, uname, day_str = callback.data.split(":", 2)
     day_idx = int(day_str)
     await callback.message.edit_text(
-        f"📅 **{DAYS[day_idx]}** — окошки @{uname}:\n"
+        f"📅 {DAYS[day_idx]} — окошки @{uname}:\n"
         "⬜ Не работает | 🟢 Готов работать | 🔴 Уже работает",
-        reply_markup=slots_kb(uname, day_idx, is_admin_view=True),
-        parse_mode="Markdown"
+        reply_markup=slots_kb(uname, day_idx, is_admin_view=True)
     )
 
 
 @dp.callback_query(F.data.startswith("adm_slot:"))
 async def cb_admin_slot(callback: types.CallbackQuery):
+    if not is_user_admin(callback.from_user.username):
+        return
     _, uname, day_str, slot = callback.data.split(":", 3)
     day_idx = int(day_str)
 
@@ -411,25 +547,45 @@ async def cb_admin_slot(callback: types.CallbackQuery):
 @dp.message()
 async def handle_text(message: types.Message):
     uid = message.from_user.id
-    if uid in waiting_for_add:
-        waiting_for_add.remove(uid)
-        clean_uname = message.text.strip().lstrip("@").lower()
-        if not clean_uname:
-            await message.answer("❌ Некорректный никнейм.")
+    username = message.from_user.username
+
+    if is_user_admin(username):
+        if uid in waiting_for_add:
+            waiting_for_add.remove(uid)
+            clean_uname = clean_username(message.text)
+            if not clean_uname:
+                await message.answer("❌ Некорректный никнейм.")
+                return
+            if is_user_admin(clean_uname):
+                await message.answer("⚠️ Администратора нельзя добавить в список репетиторов.")
+                return
+            if not get_tutor(clean_uname):
+                cursor.execute("INSERT INTO tutors (username) VALUES (?)", (clean_uname,))
+                conn.commit()
+            await message.answer("Репетитор добавлен 👍")
             return
-        cursor.execute("INSERT OR IGNORE INTO tutors (username) VALUES (?)", (clean_uname,))
-        conn.commit()
-        await message.answer(f"✅ Репетитор **@{clean_uname}** добавлен в базу.", parse_mode="Markdown")
+
+        if uid in waiting_for_del:
+            waiting_for_del.remove(uid)
+            clean_uname = clean_username(message.text)
+            if not clean_uname:
+                await message.answer("❌ Некорректный никнейм.")
+                return
+            was_deleted, tutor_user_id = delete_tutor_from_db(clean_uname)
+            if was_deleted:
+                await message.answer("Репетитор удален 👍")
+                if tutor_user_id:
+                    try:
+                        await bot.send_message(tutor_user_id, DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
+                    except Exception:
+                        pass
+            else:
+                await message.answer(f"⚠️ Репетитор @{clean_uname} не найден в базе.")
+            return
         return
 
-    if uid in waiting_for_del:
-        waiting_for_del.remove(uid)
-        clean_uname = message.text.strip().lstrip("@").lower()
-        cursor.execute("DELETE FROM tutors WHERE LOWER(username) = ?", (clean_uname,))
-        cursor.execute("DELETE FROM schedule WHERE LOWER(username) = ?", (clean_uname,))
-        conn.commit()
-        await message.answer(f"🗑 Репетитор **@{clean_uname}** удален из базы.", parse_mode="Markdown")
-        return
+    if not get_tutor(username):
+        await message.answer(DENIED_TEXT, reply_markup=ReplyKeyboardRemove())
 
 
 async def main():
