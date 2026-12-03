@@ -5,7 +5,9 @@ from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
 
 # ==========================================
-BOT_TOKEN = "9254609674:AAE9ZNRl9G9NPsUWDx_ZXhfjTJcRiNGf1mo"
+import os
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+
 ADMIN_USERNAME = "wedlordly"
 
 DIRECTIONS = [
